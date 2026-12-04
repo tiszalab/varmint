@@ -14,22 +14,22 @@ This software package will likely handle bacterial genomes (1-10 MB in size) wit
 
 ## Install from the latest release
 
-Install directly from the v0.3.0 release tarball (no git clone required):
+Install directly from the v0.3.1 release tarball (no git clone required):
 
 ```bash
-pip install https://github.com/tiszalab/varmint/archive/refs/tags/v0.3.0.tar.gz
+pip install https://github.com/tiszalab/varmint/archive/refs/tags/v0.3.1.tar.gz
 ```
 
 or with `uv` (installs as a persistent tool):
 
 ```bash
-uv tool install https://github.com/tiszalab/varmint/archive/refs/tags/v0.3.0.tar.gz
+uv tool install https://github.com/tiszalab/varmint/archive/refs/tags/v0.3.1.tar.gz
 ```
 
 or run directly without a persistent install:
 
 ```bash
-uv run --with https://github.com/tiszalab/varmint/archive/refs/tags/v0.3.0.tar.gz varmint [args...]
+uv run --with https://github.com/tiszalab/varmint/archive/refs/tags/v0.3.1.tar.gz varmint [args...]
 ```
 
 Test that `varmint` is accessible:
