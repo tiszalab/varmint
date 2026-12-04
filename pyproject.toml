@@ -42,3 +42,7 @@ include = [
   "variant_funcs.py",
   "consensus_funcs.py",
 ]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests", "test_polars_compat.py"]
