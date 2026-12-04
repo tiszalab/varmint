@@ -31,51 +31,47 @@ _IUPAC_AMBIGUITY = {
 
 
 def _get_majority_base(pos_df: pl.DataFrame, af_threshold: float) -> str:
-    """Determine consensus base for a position from allele data.
-    
-    Returns the majority base if AF >= threshold, otherwise returns
-    IUPAC ambiguity code covering all alleles above (1 - threshold).
+    """Determine the consensus base for a position from its allele rows.
+
+    Single-base alleles (the reference and SNVs) are ranked by AF, and taken in
+    that order until their combined AF reaches ``af_threshold``. One allele gives
+    that base; several give their IUPAC ambiguity code. This is the same rule
+    iVar's consensus ``-t`` uses. If even all alleles together cannot reach the
+    threshold (e.g. most reads have N at this position), the result is ``N``.
     """
-    # Get reference row
     ref_row = pos_df.filter(pl.col("var_type") == "REF")
     if ref_row.is_empty():
         return "N"  # No coverage
-    
+
     ref_base = ref_row["ref_seq"][0]
     depth = ref_row["depth"][0]
-    
-    if depth == 0:
+    if not depth:
         return "N"  # No coverage
-    
-    # Get all alt alleles and their frequencies
-    alt_rows = pos_df.filter(pl.col("allele_type") == "alt")
-    if alt_rows.is_empty():
-        return ref_base  # No variants, return reference
-    
-    # Build frequency dict
-    alleles = [(ref_base, ref_row["AF"][0])]
-    for row in alt_rows.iter_rows(named=True):
-        if row["alt_seq"] and len(row["alt_seq"]) == 1:  # SNV only
-            alleles.append((row["alt_seq"], row["AF"]))
-    
-    # Find majority allele
-    alleles.sort(key=lambda x: x[1], reverse=True)
-    majority_base, majority_af = alleles[0]
-    
-    if majority_af >= af_threshold:
-        return majority_base
-    
-    # Use ambiguity code: include all alleles > (1 - threshold)
-    cutoff = 1.0 - af_threshold
-    included = set()
+
+    alleles = [(ref_base.upper(), ref_row["AF"][0] or 0.0)]
+    for row in pos_df.filter(pl.col("var_type") == "SNV").iter_rows(named=True):
+        alt = row["alt_seq"]
+        if alt and len(alt) == 1:
+            alleles.append((alt.upper(), row["AF"] or 0.0))
+
+    # Rows can repeat when an SNV overlaps several CDS; keep one per base.
+    best: Dict[str, float] = {}
     for base, af in alleles:
-        if af > 0 and len(base) == 1:  # Only single-base alleles
-            included.add(base.upper())
-    
-    if not included:
-        return "N"
-    
-    return _IUPAC_AMBIGUITY.get(frozenset(included), "N")
+        best[base] = max(af, best.get(base, 0.0))
+    ranked = sorted(best.items(), key=lambda x: x[1], reverse=True)
+
+    included = set()
+    cumulative = 0.0
+    eps = 1e-9  # tolerate floating-point rounding in AF sums
+    for base, af in ranked:
+        if af <= 0:
+            break
+        included.add(base)
+        cumulative += af
+        if cumulative + eps >= af_threshold:
+            return _IUPAC_AMBIGUITY.get(frozenset(included), "N")
+
+    return "N"
 
 
 def write_consensus_fasta(
@@ -224,19 +220,13 @@ def write_consensus_aa_fasta(
         gene = tm.gene or composite_key[1]
         strand = tm.strand
 
-        # Collect consensus bases at each CDS position in genomic order
-        # Segments are stored in transcriptional order already
+        # Assemble the CDS in ascending genomic order (as _build_transcripts does);
+        # minus-strand CDS are reverse-complemented as a whole below.
+        # tm.segments is in transcriptional order, which is descending on '-'.
         cds_bases: List[str] = []
-        for seg in tm.segments:
-            if strand == "+":
-                positions = range(seg.start, seg.end + 1)
-            else:
-                # For minus strand, segments are in descending genomic order
-                # but we walk each segment ascending, then reverse-complement the whole CDS
-                positions = range(seg.start, seg.end + 1)
-            for gpos in positions:
-                base = base_lookup.get((contig, gpos), "N")
-                cds_bases.append(base)
+        for seg in sorted(tm.segments, key=lambda sg: sg.start):
+            for gpos in range(seg.start, seg.end + 1):
+                cds_bases.append(base_lookup.get((contig, gpos), "N"))
 
         cds_nt = "".join(cds_bases)
 

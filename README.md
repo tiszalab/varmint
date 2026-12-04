@@ -120,7 +120,9 @@ varmint \
   --consensus-af 0.5
 ```
 
-The `--consensus-af` threshold determines when to use IUPAC ambiguity codes (default: 0.5). Positions with no coverage are filled with `N`.
+At each position, single-base alleles (reference and SNVs) are taken in order of allele frequency until their combined AF reaches `--consensus-af` (default 0.5). If one allele is enough, that base is written; otherwise the IUPAC ambiguity code for all included alleles is written (e.g. A 0.49 + G 0.48 at 0.5 → `R`). This is the same rule as iVar's consensus `-t`. Positions with no coverage, or where too few reads have A/C/G/T to reach the threshold, are `N`.
+
+Indels are not yet included in the consensus: it keeps reference coordinates.
 
 ## Output Data Dictionary
 

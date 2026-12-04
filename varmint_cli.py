@@ -101,7 +101,11 @@ def parse_args() -> argparse.Namespace:
         dest="consensus_af",
         type=float,
         default=0.5,
-        help="Allele frequency threshold for consensus IUPAC ambiguity codes (default: 0.5)",
+        help=(
+            "Consensus threshold: alleles are added in order of frequency until their "
+            "combined AF reaches this value; one allele gives that base, several give an "
+            "IUPAC ambiguity code (as in iVar consensus -t)"
+        ),
     )
     p.add_argument(
         "--consensus-aa",
