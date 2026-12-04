@@ -36,6 +36,8 @@ Test that `varmint` is accessible:
 varmint -h
 ```
 
+Requires Python 3.11 or newer.
+
 Dependencies (installed automatically):
 - polars 1.x or 2.x (DataFrame/TSV)
 - pysam (BAM pileups)
