@@ -97,6 +97,12 @@ varmint \
 
 All reads at a position are counted by default. `--max-depth N` caps the reads considered per position (`0` = no limit). Versions up to 0.2.0 silently capped depth at 8000 reads, pysam's default.
 
+### Coding annotation from the GFF
+
+- **Genetic code:** `--transl-table N` sets the NCBI genetic code (default 1, standard). For translation of codons, tables 1 and 11 are identical. Use 4 for *Mycoplasma*/*Spiroplasma* and TGA-recoded phages, 15 for TAG-recoded phages (the convention prodigal-gv uses). A `transl_table=N` attribute on a CDS line in the GFF (written by NCBI, Bakta, Pharokka and others) overrides `--transl-table` for that CDS.
+- **Phase:** the GFF phase of a CDS's 5'-most segment is respected, so partial genes (e.g. at contig edges) are read in the correct frame. Bases before the first complete codon are reported as coding with `effect = partial_codon` and no codon fields.
+- **Strand:** CDS with strand `.` or `?`, or whose segments disagree on strand, are skipped with a warning and treated as non-coding.
+
 ### Parallel Processing
 
 Use the `--threads` flag to process contigs in parallel for faster execution on multi-core systems:
@@ -160,5 +166,5 @@ Indels are not yet included in the consensus: it keeps reference coordinates.
 | aa_alt | str or null | Alternate amino acid (single-letter; when determinable). |
 | codon_index | int or null | 1-based index of the affected codon within the CDS segment. |
 | codon_pos | int (1–3) or null | Position within the codon (1, 2, or 3). |
-| effect | str or null | Predicted effect (e.g., synonymous, missense, nonsense, frameshift, inframe_ins/del, mnp, unknown). |
+| effect | str or null | Predicted effect: synonymous, missense, nonsense, stop_loss, frameshift, inframe_insertion, inframe_deletion, partial_codon (base before the first complete codon of a CDS with phase > 0), unknown. |
 

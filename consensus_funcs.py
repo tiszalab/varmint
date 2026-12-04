@@ -89,7 +89,8 @@ def write_consensus_fasta(
         af_threshold: Minimum AF for unambiguous base call
     """
     # Load reference sequences
-    ref_records = list(SeqIO.parse(fasta_path, "fasta"))
+    with open(fasta_path) as fh:
+        ref_records = list(SeqIO.parse(fh, "fasta"))
     ref_seqs: Dict[str, str] = {rec.id: str(rec.seq).upper() for rec in ref_records}
     
     # Build consensus records for all contigs
@@ -178,6 +179,7 @@ def write_consensus_aa_fasta(
     gff_path: str,
     output_path: str,
     af_threshold: float = 0.5,
+    transl_table: int = 1,
 ) -> None:
     """Write consensus amino acid FASTA for each coding region.
 
@@ -191,16 +193,20 @@ def write_consensus_aa_fasta(
         gff_path: Path to GFF file with CDS features
         output_path: Path to write consensus amino acid FASTA
         af_threshold: Minimum AF for unambiguous base call
+        transl_table: NCBI genetic code for CDS without a GFF `transl_table` attribute
+
+    Translation starts at the first complete codon (after the GFF phase).
     """
     from variant_funcs import _build_transcripts
 
     # Load reference sequences
-    ref_seqs: Dict[str, str] = {
-        rec.id: str(rec.seq).upper() for rec in SeqIO.parse(fasta_path, "fasta")
-    }
+    from variant_funcs import _read_fasta
+
+    ref_seqs: Dict[str, str] = _read_fasta(fasta_path)
 
     # Build transcript models from GFF
-    transcripts, _segments_by_contig = _build_transcripts(gff_path, ref_seqs)
+    # warn=False: met_variant_alleles already reported skipped CDS for this GFF.
+    transcripts, _segments_by_contig = _build_transcripts(gff_path, ref_seqs, transl_table, warn=False)
 
     if not transcripts:
         import sys
@@ -234,19 +240,25 @@ def write_consensus_aa_fasta(
         if strand == "-":
             cds_nt = str(Seq(cds_nt).reverse_complement())
 
+        # Skip bases before the first complete codon (GFF phase)
+        cds_nt = cds_nt[tm.phase :]
+
         # Translate (N codons -> X)
         # Pad to multiple of 3 if needed
         remainder = len(cds_nt) % 3
         if remainder != 0:
             cds_nt += "N" * (3 - remainder)
 
-        aa_seq = str(Seq(cds_nt).translate())
+        aa_seq = str(Seq(cds_nt).translate(table=tm.transl_table))
 
         tid_str = composite_key[1]
         record = SeqRecord(
             Seq(aa_seq),
             id=f"{contig}|{tid_str}",
-            description=f"gene={gene} strand={strand} af_threshold={af_threshold} nt_len={len(cds_nt)}",
+            description=(
+                f"gene={gene} strand={strand} transl_table={tm.transl_table} "
+                f"af_threshold={af_threshold} nt_len={len(cds_nt)}"
+            ),
         )
         aa_records.append(record)
 

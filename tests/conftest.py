@@ -139,3 +139,17 @@ def make_bam(tmp_path: Path):
         return str(write_bam(tmp_path / f"sample{counter['n']}.bam", reads))
 
     return _make
+
+
+@pytest.fixture
+def make_gff(tmp_path: Path):
+    """Write a GFF from a list of lines (no header needed); returns its path as str."""
+    counter = {"n": 0}
+
+    def _make(lines: Iterable[str]) -> str:
+        counter["n"] += 1
+        p = tmp_path / f"custom{counter['n']}.gff"
+        p.write_text("##gff-version 3\n" + "\n".join(lines) + "\n")
+        return str(p)
+
+    return _make

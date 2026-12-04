@@ -15,10 +15,13 @@ import os
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 from concurrent.futures import ProcessPoolExecutor, as_completed
+import multiprocessing
+import sys
 
 import polars as pl
 import pysam
 from Bio import SeqIO
+from Bio.Data import CodonTable
 from Bio.Seq import Seq
 
 
@@ -75,7 +78,11 @@ def _fisher_exact_two_sided(a: int, b: int, c: int, d: int) -> float:
     lps = [logp(x) for x in range(lower, upper + 1)]
     # Compute two-sided p-value as sum of probs <= observed prob (with small tol)
     tol = 1e-12
-    p = sum(math.exp(lp) for lp in lps if lp <= lp_obs + tol)
+    p_in = sum(math.exp(lp) for lp in lps if lp <= lp_obs + tol)
+    p_out = sum(math.exp(lp) for lp in lps if lp > lp_obs + tol)
+    # Both sums are accurate for small values; use whichever avoids cancellation, so a
+    # balanced table gives exactly 1.0 and a tiny p-value keeps its precision.
+    p = p_in if p_in <= p_out else 1.0 - p_out
     # Guard against tiny numerical issues
     if p < 0:
         p = 0.0
@@ -104,7 +111,14 @@ class TranscriptModel:
     gene: Optional[str]
     strand: str
     segments: List[SegmentRec]
-    cds_seq: str  # 5'->3' coding DNA sequence (upper case)
+    cds_seq: str  # 5'->3' coding DNA sequence (upper case), including any phase bases
+    phase: int = 0  # bases before the first complete codon (GFF phase of the 5'-most segment)
+    transl_table: int = 1  # NCBI genetic code id
+
+    @property
+    def frame_seq(self) -> str:
+        """CDS sequence starting at the first complete codon."""
+        return self.cds_seq[self.phase :]
 
 
 def _parse_gff_attributes(attr_field: str) -> Dict[str, str]:
@@ -127,29 +141,60 @@ def _parse_gff_attributes(attr_field: str) -> Dict[str, str]:
     return attrs
 
 
+def _read_fasta(fasta_path: str) -> Dict[str, str]:
+    """Read a FASTA into {id: upper-case sequence}, closing the file afterwards."""
+    with open(fasta_path) as fh:
+        return {rec.id: str(rec.seq).upper() for rec in SeqIO.parse(fh, "fasta")}
+
+
+def _validate_transl_table(table: object) -> int:
+    """Return `table` as an int if it is a known NCBI genetic code id, else raise ValueError."""
+    try:
+        table_id = int(table)  # type: ignore[arg-type]
+        CodonTable.unambiguous_dna_by_id[table_id]
+    except (KeyError, TypeError, ValueError):
+        raise ValueError(
+            f"Unknown translation table {table!r}; expected an NCBI genetic code id (e.g. 1, 4, 11)"
+        ) from None
+    return table_id
+
+
+def _parse_phase(phase: str) -> int:
+    return int(phase) if phase in ("0", "1", "2") else 0
+
+
 def _build_transcripts(
-    gff_path: str, ref_seqs: Dict[str, str]
+    gff_path: str,
+    ref_seqs: Dict[str, str],
+    transl_table: int = 1,
+    warn: bool = True,
 ) -> Tuple[Dict[Tuple[str, str], TranscriptModel], Dict[str, List[SegmentRec]]]:
     """Build transcript models (CDS only) and per-contig segment index.
 
+    `transl_table` is the genetic code for CDS without a `transl_table` attribute in the
+    GFF; a per-CDS attribute takes precedence. CDS without a usable strand ('.', '?', or
+    mixed strands within one transcript) are skipped, with a warning if `warn`.
+
     Returns (transcripts_by_id, segments_by_contig)
     """
-    grouped: Dict[Tuple[str, str], List[Tuple[int, int, str, Optional[str]]]] = defaultdict(list)
+    transl_table = _validate_transl_table(transl_table)
+    # key -> list of (start, end, strand, phase)
+    grouped: Dict[Tuple[str, str], List[Tuple[int, int, str, int]]] = defaultdict(list)
     gene_name_by_key: Dict[Tuple[str, str], Optional[str]] = {}
-    strand_by_key: Dict[Tuple[str, str], str] = {}
+    table_by_key: Dict[Tuple[str, str], int] = {}
 
     with open(gff_path, "r") as fh:
         for line in fh:
+            if line.startswith("##FASTA"):
+                break
             if not line.strip() or line.startswith("#"):
                 continue
             parts = line.rstrip("\n").split("\t")
             if len(parts) < 9:
                 continue
-            seqid, _source, ftype, start, end, _score, strand, _phase, attrs = parts
+            seqid, _source, ftype, start, end, _score, strand, phase, attrs = parts[:9]
             if ftype != "CDS":
                 continue
-            start_i = int(start)
-            end_i = int(end)
             attrs_d = _parse_gff_attributes(attrs)
             tid = (
                 attrs_d.get("Parent")
@@ -169,43 +214,49 @@ def _build_transcripts(
                 or tid
             )
             key = (seqid, tid)
-            grouped[key].append((start_i, end_i, strand, gene_name))
-            strand_by_key[key] = strand
+            grouped[key].append((int(start), int(end), strand, _parse_phase(phase)))
             gene_name_by_key[key] = gene_name
+            if "transl_table" in attrs_d:
+                try:
+                    table_by_key[key] = _validate_transl_table(attrs_d["transl_table"])
+                except ValueError as e:
+                    raise ValueError(f"{e} (GFF CDS {tid} on {seqid})") from None
 
     transcripts: Dict[Tuple[str, str], TranscriptModel] = {}
     segments_by_contig: Dict[str, List[SegmentRec]] = defaultdict(list)
+    skipped: List[str] = []
 
     for (contig, tid), segs in grouped.items():
         if contig not in ref_seqs:
             # No sequence available for this contig in FASTA
             continue
-        strand = strand_by_key[(contig, tid)]
+        strands = {sg[2] for sg in segs}
+        if len(strands) > 1:
+            skipped.append(f"{tid} on {contig} (mixed strands)")
+            continue
+        strand = strands.pop()
+        if strand not in ("+", "-"):
+            skipped.append(f"{tid} on {contig} (strand '{strand}')")
+            continue
         gene_name = gene_name_by_key[(contig, tid)]
-        # Build coding sequence correctly:
-        # - '+' strand: concatenate segments in ascending genomic order
-        # - '-' strand: concatenate segments in ascending order then reverse-complement
-        segs_asc = sorted(segs, key=lambda x: x[0])
-        seq_pieces: List[str] = []
-        for (s, e, _st, _gn) in segs_asc:
-            s1 = max(1, s)
-            e1 = e
-            seq_pieces.append(ref_seqs[contig][s1 - 1 : e1])
 
-        cds = "".join(seq_pieces)
+        # Coding sequence: concatenate segments in ascending genomic order; on '-'
+        # reverse-complement the whole thing.
+        segs_asc = sorted(segs, key=lambda x: x[0])
+        cds = "".join(ref_seqs[contig][max(1, s) - 1 : e] for (s, e, _st, _ph) in segs_asc)
         if strand == "-":
             cds = str(Seq(cds).reverse_complement())
 
-        # Compute cumulative offsets in transcript 5'->3' order.
-        # For '-' strand, transcript order corresponds to descending genomic order;
-        # for '+', it corresponds to ascending genomic order.
-        segs_for_offsets = (
-            sorted(segs, key=lambda x: x[0]) if strand == "+" else sorted(segs, key=lambda x: x[0], reverse=True)
-        )
+        # Transcript 5'->3' order: ascending on '+', descending on '-'.
+        segs_tx = segs_asc if strand == "+" else sorted(segs, key=lambda x: x[1], reverse=True)
+        # Only the 5'-most segment's phase matters: segments are concatenated directly,
+        # so later phases are implied (overlapping segments encode -1 slippage).
+        phase = segs_tx[0][3]
+
         cum = 0
         seg_recs: List[SegmentRec] = []
         composite_key = (contig, tid)
-        for idx, (s, e, _st, _gn) in enumerate(segs_for_offsets):
+        for idx, (s, e, _st, _ph) in enumerate(segs_tx):
             seg_rec = SegmentRec(
                 contig=contig,
                 transcript_id=composite_key,
@@ -221,21 +272,46 @@ def _build_transcripts(
             segments_by_contig[contig].append(seg_rec)
             seg_recs.append(seg_rec)
 
-        tm = TranscriptModel(
+        transcripts[composite_key] = TranscriptModel(
             contig=contig,
             transcript_id=composite_key,
             gene=gene_name,
             strand=strand,
             segments=seg_recs,
             cds_seq=cds.upper(),
+            phase=phase,
+            transl_table=table_by_key.get(composite_key, transl_table),
         )
-        transcripts[composite_key] = tm
+
+    if skipped and warn:
+        shown = "; ".join(skipped[:10]) + ("; ..." if len(skipped) > 10 else "")
+        sys.stderr.write(
+            f"[varmint] WARNING: skipped {len(skipped)} CDS transcript(s) without a usable "
+            f"strand (treated as non-coding): {shown}\n"
+        )
 
     # Sort segments on each contig by start for quicker linear scans
     for contig in list(segments_by_contig.keys()):
         segments_by_contig[contig].sort(key=lambda r: r.start)
 
     return transcripts, segments_by_contig
+
+
+def _partial_codon_annotation(tm: TranscriptModel) -> Dict[str, object]:
+    """Annotation for a base before the first complete codon (GFF phase > 0)."""
+    return {
+        "is_coding": True,
+        "gene": tm.gene,
+        "transcript_id": tm.transcript_id[1],
+        "strand": tm.strand,
+        "codon_ref": None,
+        "codon_alt": None,
+        "aa_ref": None,
+        "aa_alt": None,
+        "codon_index": None,
+        "codon_pos": None,
+        "effect": "partial_codon",
+    }
 
 
 def _annotate_coding_effect(
@@ -263,20 +339,23 @@ def _annotate_coding_effect(
                 offset_in_seg = rec.end - pos1
                 alt_coding_base = _comp_base(alt_base)
 
-            idx = rec.cumulative_offset + offset_in_seg
-            if idx < 0 or idx >= len(tm.cds_seq):
+            idx = rec.cumulative_offset + offset_in_seg - tm.phase
+            frame_seq = tm.frame_seq
+            if idx < 0:
+                out.append(_partial_codon_annotation(tm))
+                continue
+            if idx >= len(frame_seq):
                 continue
             codon_start = (idx // 3) * 3
-            if codon_start + 3 > len(tm.cds_seq):
+            if codon_start + 3 > len(frame_seq):
                 continue
-            codon_ref = tm.cds_seq[codon_start : codon_start + 3]
+            codon_ref = frame_seq[codon_start : codon_start + 3]
             codon_list = list(codon_ref)
             codon_list[idx % 3] = alt_coding_base
             codon_alt = "".join(codon_list)
 
-            # Translate using the Standard genetic code (NCBI table 1)
-            aa_ref = str(Seq(codon_ref).translate(table=1))
-            aa_alt = str(Seq(codon_alt).translate(table=1))
+            aa_ref = str(Seq(codon_ref).translate(table=tm.transl_table))
+            aa_alt = str(Seq(codon_alt).translate(table=tm.transl_table))
 
             if aa_ref == aa_alt:
                 effect = "synonymous"
@@ -332,8 +411,11 @@ def _annotate_indel_effect(
                 offset_in_seg = pos1 - rec.start
             else:
                 offset_in_seg = rec.end - pos1
-            idx = rec.cumulative_offset + offset_in_seg
-            if idx < 0 or idx >= len(tm.cds_seq):
+            idx = rec.cumulative_offset + offset_in_seg - tm.phase
+            if idx < 0:
+                out.append(_partial_codon_annotation(tm))
+                continue
+            if idx >= len(tm.frame_seq):
                 continue
 
             if dlen % 3 != 0:
@@ -861,6 +943,7 @@ def met_variant_alleles(
     strand_bias_alpha: Optional[float] = None,
     threads: int = 1,
     max_depth: int = 0,
+    transl_table: int = 1,
 ) -> pl.DataFrame:
     """One row per allele (including reference) per covered position.
 
@@ -872,6 +955,9 @@ def met_variant_alleles(
     two-sided p-value < strand_bias_alpha will be filtered out (not emitted).
 
     max_depth caps the number of reads considered per position (0 = no cap).
+
+    transl_table is the NCBI genetic code used for CDS without a `transl_table`
+    attribute in the GFF (a per-CDS attribute takes precedence).
     Note that pysam's own default cap (8000) is deliberately not used.
 
     If vcf_path is provided, a column `VCF_PASS` will be added that reflects the
@@ -880,9 +966,9 @@ def met_variant_alleles(
     list of filter names. Rows without a matching VCF allele will have VCF_PASS=None.
     """
     # Load reference sequences
-    ref_seqs: Dict[str, str] = {rec.id: str(rec.seq).upper() for rec in SeqIO.parse(fasta_path, "fasta")}
+    ref_seqs = _read_fasta(fasta_path)
     # Build CDS models
-    transcripts, segments_by_contig = _build_transcripts(gff_path, ref_seqs)
+    transcripts, segments_by_contig = _build_transcripts(gff_path, ref_seqs, transl_table)
     if not transcripts:
         import sys
         sys.stderr.write("[varmint] WARNING: No CDS features found in GFF. All positions will be non-coding.\n")
@@ -923,7 +1009,11 @@ def met_variant_alleles(
             'max_depth': max_depth,
         }
         
-        with ProcessPoolExecutor(max_workers=threads) as executor:
+        # "spawn" rather than the Linux default "fork": by now Polars' thread pool is
+        # running, and forking a multithreaded process can deadlock the workers.
+        with ProcessPoolExecutor(
+            max_workers=threads, mp_context=multiprocessing.get_context("spawn")
+        ) as executor:
             futures = {}
             for chunk in chunks:
                 contig, start, end = chunk

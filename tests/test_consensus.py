@@ -42,7 +42,8 @@ def _consensus_aa(tmp_path, ref_paths, make_bam, reads):
     df = met_variant_alleles(bam_path=make_bam(reads), fasta_path=fasta, gff_path=gff)
     out = tmp_path / "aa.fasta"
     write_consensus_aa_fasta(df, fasta, gff, str(out))
-    return {rec.id: str(rec.seq) for rec in SeqIO.parse(str(out), "fasta")}
+    with open(out) as fh:
+        return {rec.id: str(rec.seq) for rec in SeqIO.parse(fh, "fasta")}
 
 
 def test_consensus_aa_matches_reference_translation(tmp_path, ref_paths, make_bam):
