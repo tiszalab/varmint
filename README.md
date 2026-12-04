@@ -10,24 +10,26 @@ This software package will likely handle bacterial genomes (1-10 MB in size) wit
 > That said, I think the codebase is quite robust.
 > Please consider this extremely open source and PRs are more than welcome.
 
+> **Upgrading from 0.2.0?** Version 0.3.0 fixes bugs that changed results (insertions, depth over 8000 reads, consensus). See [CHANGELOG.md](CHANGELOG.md).
+
 ## Install from the latest release
 
-Install directly from the v0.2.0 release tarball (no git clone required):
+Install directly from the v0.3.0 release tarball (no git clone required):
 
 ```bash
-pip install https://github.com/tiszalab/varmint/archive/refs/tags/v0.2.0.tar.gz
+pip install https://github.com/tiszalab/varmint/archive/refs/tags/v0.3.0.tar.gz
 ```
 
 or with `uv` (installs as a persistent tool):
 
 ```bash
-uv tool install https://github.com/tiszalab/varmint/archive/refs/tags/v0.2.0.tar.gz
+uv tool install https://github.com/tiszalab/varmint/archive/refs/tags/v0.3.0.tar.gz
 ```
 
 or run directly without a persistent install:
 
 ```bash
-uv run --with https://github.com/tiszalab/varmint/archive/refs/tags/v0.2.0.tar.gz varmint [args...]
+uv run --with https://github.com/tiszalab/varmint/archive/refs/tags/v0.3.0.tar.gz varmint [args...]
 ```
 
 Test that `varmint` is accessible:
