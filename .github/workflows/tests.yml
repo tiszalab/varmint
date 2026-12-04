@@ -1,0 +1,31 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  pytest:
+    name: pytest (${{ matrix.python-version }}${{ matrix.polars && format(', {0}', matrix.polars) || '' }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+        include:
+          # pyproject allows Polars 1.x and 2.x. The 3.11 job is pinned to 1.x;
+          # the others resolve to 2.x.
+          - python-version: "3.11"
+            polars: "polars<2"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install
+        run: python -m pip install ".[test]" ${{ matrix.polars && format('"{0}"', matrix.polars) || '' }}
+      - name: Show versions
+        run: python -c "import sys, polars, pysam, Bio; print(sys.version); print('polars', polars.__version__, 'pysam', pysam.__version__, 'biopython', Bio.__version__)"
+      - name: Run tests
+        run: python -m pytest -q

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 import math
+import os
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -364,6 +365,14 @@ def _annotate_indel_effect(
     return out
 
 
+# htslib needs a positive cap; 0 (the varmint default) means "no practical limit".
+_UNLIMITED_DEPTH = 2**31 - 1
+
+
+def _effective_max_depth(max_depth: int) -> int:
+    return _UNLIMITED_DEPTH if not max_depth or max_depth <= 0 else int(max_depth)
+
+
 def _process_region(
     contig: str,
     start: int,
@@ -378,6 +387,7 @@ def _process_region(
     min_depth: int,
     min_map_qual: int,
     strand_bias_alpha: Optional[float],
+    max_depth: int = 0,
 ) -> List[Dict[str, object]]:
     """Process a single genomic region and return variant records.
 
@@ -388,42 +398,6 @@ def _process_region(
     def _vcf_lookup(ctg: str, pos1_l: int, ref_s: str, alt_s: str) -> Optional[str]:
         return vcf_filter_map.get((ctg, pos1_l, ref_s, alt_s))
 
-    def _extract_insertion(read: pysam.AlignedSegment, ref_pos0: int, anchor_qpos: int, ins_len: int) -> Tuple[Optional[str], int, int]:
-        """Return (inserted_seq, qual_sum, n_bases) for insertion after ref_pos0 in read.
-        Uses CIGAR string to extract inserted bases directly from query_sequence.
-        """
-        if read.cigartuples is None or read.query_sequence is None:
-            return None, 0, 0
-        query_idx = 0
-        ref_idx = read.reference_start
-        for op, length in read.cigartuples:
-            if ref_idx > ref_pos0:
-                break
-            if op == 0:  # M (match/mismatch)
-                query_idx += length
-                ref_idx += length
-            elif op == 1:  # I (insertion)
-                if ref_idx == ref_pos0 + 1 and anchor_qpos == query_idx - 1:
-                    ins_start = query_idx
-                    ins_end = min(query_idx + ins_len, len(read.query_sequence))
-                    actual_len = ins_end - ins_start
-                    if actual_len != ins_len:
-                        return None, 0, 0
-                    seq = read.query_sequence[ins_start:ins_end].upper()
-                    qsum = 0
-                    if read.query_qualities is not None:
-                        for qpos in range(ins_start, ins_end):
-                            qsum += int(read.query_qualities[qpos])
-                    return seq, qsum, actual_len
-                query_idx += length
-            elif op == 2:  # D (deletion)
-                ref_idx += length
-            elif op == 4:  # S (soft clip)
-                query_idx += length
-            elif op == 3:  # N (skip)
-                ref_idx += length
-        return None, 0, 0
-
     with pysam.AlignmentFile(bam_path, "rb") as bam:
         for puc in bam.pileup(
             contig,
@@ -432,6 +406,7 @@ def _process_region(
             truncate=True,
             stepper="samtools",
             min_base_quality=min_base_qual,
+            max_depth=_effective_max_depth(max_depth),
         ):
             pos1 = puc.reference_pos + 1
             if pos1 < 1 or pos1 > len(ref_seq):
@@ -511,8 +486,14 @@ def _process_region(
                 # Insertion immediately after this base
                 if pr.indel and pr.indel > 0:
                     ins_len = pr.indel
-                    ins_seq, qsum, qn = _extract_insertion(read, puc.reference_pos, qp, ins_len)
-                    if ins_seq and len(ins_seq) == ins_len:
+                    # pysam reports the insertion on the anchor base; the inserted
+                    # bases are the next `ins_len` bases of the read.
+                    ins_start = qp + 1
+                    ins_end = ins_start + ins_len
+                    ins_seq = read.query_sequence[ins_start:ins_end].upper()
+                    qsum = sum(int(q) for q in quals[ins_start:ins_end]) if quals is not None else 0
+                    qn = ins_len if quals is not None else 0
+                    if len(ins_seq) == ins_len:
                         ins_counts[ins_seq] += 1
                         if read.is_reverse:
                             ins_rev[ins_seq] += 1
@@ -837,6 +818,38 @@ def _process_region(
     return records
 
 
+def _load_vcf_filter_map(vcf_path: str) -> Dict[Tuple[str, int, str, str], str]:
+    """Map (contig, pos1, REF, ALT) -> FILTER status ("PASS" or ';'-joined filter names).
+
+    Raises FileNotFoundError if the file does not exist and ValueError if it cannot be
+    parsed, rather than silently returning no annotations.
+    """
+    if not os.path.isfile(vcf_path):
+        raise FileNotFoundError(f"VCF not found: {vcf_path}")
+
+    vcf_filter_map: Dict[Tuple[str, int, str, str], str] = {}
+    # Suppress noisy htslib warnings (e.g., contig not defined in header) while parsing.
+    # This affects global htslib logging in this process, so restore it afterwards.
+    orig_verbosity = pysam.set_verbosity(0)
+    try:
+        with pysam.VariantFile(vcf_path) as vcf:
+            for rec in vcf:
+                ref_v = (rec.ref or "").upper()
+                filt_keys = list(rec.filter.keys())  # empty when FILTER is '.'
+                status = (
+                    "PASS"
+                    if not filt_keys or "PASS" in filt_keys
+                    else ";".join(sorted(str(x) for x in filt_keys))
+                )
+                for alt_v in rec.alts or []:
+                    vcf_filter_map[(rec.contig, int(rec.pos), ref_v, alt_v.upper())] = status
+    except (OSError, ValueError) as e:
+        raise ValueError(f"Could not read VCF {vcf_path}: {e}") from e
+    finally:
+        pysam.set_verbosity(orig_verbosity)
+    return vcf_filter_map
+
+
 def met_variant_alleles(
     bam_path: str,
     fasta_path: str,
@@ -847,6 +860,7 @@ def met_variant_alleles(
     min_map_qual: int = 0,
     strand_bias_alpha: Optional[float] = None,
     threads: int = 1,
+    max_depth: int = 0,
 ) -> pl.DataFrame:
     """One row per allele (including reference) per covered position.
 
@@ -856,6 +870,9 @@ def met_variant_alleles(
     
     If strand_bias_alpha is provided, alt alleles (SNV/INS/DEL) with Fisher's exact
     two-sided p-value < strand_bias_alpha will be filtered out (not emitted).
+
+    max_depth caps the number of reads considered per position (0 = no cap).
+    Note that pysam's own default cap (8000) is deliberately not used.
 
     If vcf_path is provided, a column `VCF_PASS` will be added that reflects the
     FILTER field from the VCF for a matching allele at (contig, pos, ref, alt).
@@ -873,38 +890,7 @@ def met_variant_alleles(
     # Optional: build VCF FILTER status map per allele
     vcf_filter_map: Dict[Tuple[str, int, str, str], str] = {}
     if vcf_path:
-        try:
-            # Suppress noisy htslib warnings (e.g., contig not defined in header)
-            # while parsing VCF. This affects global htslib logging in this process.
-            orig_verbosity = None
-            try:
-                orig_verbosity = pysam.get_verbosity()
-                pysam.set_verbosity(0)
-            except Exception:
-                pass
-            try:
-                with pysam.VariantFile(vcf_path) as vcf:
-                    for rec in vcf:  # iterate all records
-                        cont = rec.contig
-                        pos1_v = int(rec.pos)
-                        ref_v = (rec.ref or "").upper()
-                        alts_v = [a.upper() for a in (rec.alts or [])]
-                        try:
-                            filt_keys = list(rec.filter.keys())  # may be empty when PASS
-                        except Exception:
-                            filt_keys = []
-                        status = "PASS" if not filt_keys or "PASS" in filt_keys else ";".join(sorted(str(x) for x in filt_keys))
-                        for alt_v in alts_v:
-                            vcf_filter_map[(cont, pos1_v, ref_v, alt_v)] = status
-            finally:
-                if orig_verbosity is not None:
-                    try:
-                        pysam.set_verbosity(orig_verbosity)
-                    except Exception:
-                        pass
-        except Exception:
-            # If VCF cannot be read, proceed without VCF_PASS annotations
-            vcf_filter_map = {}
+        vcf_filter_map = _load_vcf_filter_map(vcf_path)
 
     # Determine target contigs
     with pysam.AlignmentFile(bam_path, "rb") as bam:
@@ -934,6 +920,7 @@ def met_variant_alleles(
             'min_depth': min_depth,
             'min_map_qual': min_map_qual,
             'strand_bias_alpha': strand_bias_alpha,
+            'max_depth': max_depth,
         }
         
         with ProcessPoolExecutor(max_workers=threads) as executor:
@@ -971,6 +958,7 @@ def met_variant_alleles(
                 min_depth=min_depth,
                 min_map_qual=min_map_qual,
                 strand_bias_alpha=strand_bias_alpha,
+                max_depth=max_depth,
             )
             records.extend(chunk_records)
     

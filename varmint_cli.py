@@ -65,6 +65,13 @@ def parse_args() -> argparse.Namespace:
         help="Minimum mapping quality (MAPQ) to include a read",
     )
     p.add_argument(
+        "--max-depth",
+        dest="max_depth",
+        type=int,
+        default=0,
+        help="Maximum reads considered per position; 0 means no limit",
+    )
+    p.add_argument(
         "--strand-bias-alpha",
         dest="strand_bias_alpha",
         type=float,
@@ -94,7 +101,11 @@ def parse_args() -> argparse.Namespace:
         dest="consensus_af",
         type=float,
         default=0.5,
-        help="Allele frequency threshold for consensus IUPAC ambiguity codes (default: 0.5)",
+        help=(
+            "Consensus threshold: alleles are added in order of frequency until their "
+            "combined AF reaches this value; one allele gives that base, several give an "
+            "IUPAC ambiguity code (as in iVar consensus -t)"
+        ),
     )
     p.add_argument(
         "--consensus-aa",
@@ -129,6 +140,7 @@ def main() -> int:
             min_map_qual=args.min_map_qual,
             strand_bias_alpha=args.strand_bias_alpha,
             threads=args.threads,
+            max_depth=args.max_depth,
         )
     except Exception as e:
         sys.stderr.write(f"{MSG_PREFIX} ERROR during variant processing: {e}\n")
