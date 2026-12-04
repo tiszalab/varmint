@@ -72,6 +72,18 @@ def parse_args() -> argparse.Namespace:
         help="Maximum reads considered per position; 0 means no limit",
     )
     p.add_argument(
+        "--transl-table",
+        dest="transl_table",
+        type=int,
+        default=1,
+        help=(
+            "NCBI genetic code for CDS without a transl_table attribute in the GFF "
+            "(e.g. 1 standard, 11 bacterial, 4 Mycoplasma/Spiroplasma and TGA-recoded phages, "
+            "15 TAG-recoded phages). "
+            "A per-CDS transl_table attribute in the GFF takes precedence."
+        ),
+    )
+    p.add_argument(
         "--strand-bias-alpha",
         dest="strand_bias_alpha",
         type=float,
@@ -141,6 +153,7 @@ def main() -> int:
             strand_bias_alpha=args.strand_bias_alpha,
             threads=args.threads,
             max_depth=args.max_depth,
+            transl_table=args.transl_table,
         )
     except Exception as e:
         sys.stderr.write(f"{MSG_PREFIX} ERROR during variant processing: {e}\n")
@@ -177,6 +190,7 @@ def main() -> int:
                 gff_path=args.gff,
                 output_path=args.consensus_aa,
                 af_threshold=args.consensus_af,
+                transl_table=args.transl_table,
             )
             sys.stdout.write(f"{MSG_PREFIX} Wrote consensus AA FASTA to {args.consensus_aa}\n")
         except Exception as e:

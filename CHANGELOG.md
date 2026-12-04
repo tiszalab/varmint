@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.1 — 2026-12-04
+
+### Added
+
+- `--transl-table N` sets the NCBI genetic code for coding annotation and the consensus AA FASTA (default 1). A `transl_table` attribute on a GFF CDS line overrides it for that CDS ([#10](https://github.com/tiszalab/varmint/issues/10)).
+
+### Fixed
+
+- The GFF phase column is now used, so CDS whose first codon is incomplete are annotated and translated in the correct frame. Bases before the first complete codon get `effect = partial_codon` ([#11](https://github.com/tiszalab/varmint/issues/11)).
+- CDS with strand `.`/`?`, or with segments on both strands, were annotated with minus-strand logic on a plus-strand sequence. They are now skipped with a warning ([#12](https://github.com/tiszalab/varmint/issues/12)).
+- `--threads` now starts worker processes with `spawn` instead of `fork`, which could deadlock because Polars' thread pool is already running ([#21](https://github.com/tiszalab/varmint/issues/21)).
+- `strand_bias_p` is exactly 1.0 for balanced strand counts, instead of 0.99999999999999.
+- The reference FASTA is closed after reading.
+
 ## 0.3.0 — 2026-12-04
 
 This release fixes several bugs that changed results silently. **If you used varmint 0.2.0 or earlier, check the "Effect on existing results" section below.**
