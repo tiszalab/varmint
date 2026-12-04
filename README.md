@@ -91,6 +91,8 @@ varmint \
 
 **Ensure your BAM is coordinate-sorted and indexed (`.bai`).**
 
+All reads at a position are counted by default. `--max-depth N` caps the reads considered per position (`0` = no limit). Versions up to 0.2.0 silently capped depth at 8000 reads, pysam's default.
+
 ### Parallel Processing
 
 Use the `--threads` flag to process contigs in parallel for faster execution on multi-core systems:

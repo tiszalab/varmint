@@ -11,6 +11,7 @@ from conftest import (
     REF,
     alternating,
     del_read,
+    ins_read,
     ref_read,
     snv_read,
     write_vcf,
@@ -163,3 +164,60 @@ def test_threads_match_serial(ref_paths, make_bam):
     parallel = run(bam, ref_paths, threads=2)
     assert serial.equals(parallel)
     assert set(serial["contig"].unique()) == {"c1", "c2"}
+
+
+@pytest.mark.parametrize("eqx", [False, True], ids=["M", "=X"])
+def test_insertion(ref_paths, make_bam, eqx):
+    anchor = 60  # in plus1 CDS
+    reads = alternating(6, ref_read, "c1", 0, 120) + alternating(
+        4, ins_read, "c1", 0, 120, anchor, "TTT", eqx=eqx
+    )
+    df = run(make_bam(reads), ref_paths)
+    ins = rows(df, anchor, "INS")
+    assert ins.height == 1
+    i = ins.row(0, named=True)
+    assert i["ref_seq"] == REF["c1"][anchor - 1]
+    assert i["alt_seq"] == REF["c1"][anchor - 1] + "TTT"
+    assert i["allele_count"] == 4
+    assert i["AF"] == pytest.approx(0.4)
+    assert (i["alt_fwd"], i["alt_rev"]) == (2, 2)
+    assert i["allele_avgq"] == pytest.approx(40.0)
+    assert i["effect"] == "inframe_insertion"
+    # The anchor base itself is still counted as reference in every read.
+    assert rows(df, anchor, "REF")["depth"].item() == 10
+
+
+def test_insertion_frameshift_and_vcf_match(ref_paths, make_bam, tmp_path):
+    anchor = 70
+    anchor_base = REF["c1"][anchor - 1]
+    reads = alternating(4, ref_read, "c1", 0, 120) + alternating(4, ins_read, "c1", 0, 120, anchor, "GA")
+    vcf = write_vcf(tmp_path / "ins.vcf", [("c1", anchor, anchor_base, anchor_base + "GA", "PASS")])
+    df = run(make_bam(reads), ref_paths, vcf_path=str(vcf))
+    i = rows(df, anchor, "INS").row(0, named=True)
+    assert i["effect"] == "frameshift"
+    assert i["VCF_PASS"] == "PASS"
+
+
+def test_depth_not_capped_at_pysam_default(ref_paths, make_bam):
+    n = 8500  # pysam's pileup default max_depth is 8000
+    df = run(make_bam([ref_read("c2", 0, 20) for _ in range(n)]), ref_paths)
+    assert rows(df, 10, "REF", contig="c2")["depth"].item() == n
+
+
+def test_max_depth_option(ref_paths, make_bam):
+    df = run(make_bam([ref_read("c2", 0, 20) for _ in range(50)]), ref_paths, max_depth=20)
+    assert rows(df, 10, "REF", contig="c2")["depth"].item() == 20
+
+
+def test_missing_vcf_raises(ref_paths, make_bam, tmp_path):
+    bam = make_bam(alternating(4, ref_read, "c1", 0, 50))
+    with pytest.raises(FileNotFoundError):
+        run(bam, ref_paths, vcf_path=str(tmp_path / "does_not_exist.vcf"))
+
+
+def test_malformed_vcf_raises(ref_paths, make_bam, tmp_path):
+    bam = make_bam(alternating(4, ref_read, "c1", 0, 50))
+    bad = tmp_path / "bad.vcf"
+    bad.write_text("this is not a vcf\n")
+    with pytest.raises(ValueError, match="VCF"):
+        run(bam, ref_paths, vcf_path=str(bad))

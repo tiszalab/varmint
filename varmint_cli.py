@@ -65,6 +65,13 @@ def parse_args() -> argparse.Namespace:
         help="Minimum mapping quality (MAPQ) to include a read",
     )
     p.add_argument(
+        "--max-depth",
+        dest="max_depth",
+        type=int,
+        default=0,
+        help="Maximum reads considered per position; 0 means no limit",
+    )
+    p.add_argument(
         "--strand-bias-alpha",
         dest="strand_bias_alpha",
         type=float,
@@ -129,6 +136,7 @@ def main() -> int:
             min_map_qual=args.min_map_qual,
             strand_bias_alpha=args.strand_bias_alpha,
             threads=args.threads,
+            max_depth=args.max_depth,
         )
     except Exception as e:
         sys.stderr.write(f"{MSG_PREFIX} ERROR during variant processing: {e}\n")
